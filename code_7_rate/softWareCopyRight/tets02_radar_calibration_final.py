@@ -1,4 +1,4 @@
-"""水文雷达流速关系率定与精度检验软件 V1.0。
+"""水文雷达流速关系率定与精度检验软件 V2.0。
 
 启动桌面界面：python radar_calibration.py
 批处理：python radar_calibration.py --input samples.csv --output results
@@ -10,6 +10,8 @@ import argparse
 import hashlib
 import json
 import math
+import re
+import warnings
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ import pandas as pd
 from scipy.stats import norm, t as student_t
 
 NAME = "水文雷达流速关系率定与精度检验软件"
-VERSION = "1.0"
+VERSION = "2.0"
 ALIASES = {
     "序号": ["序号", "编号"],
     "雷达流速": ["雷达流速", "雷达速度vr", "雷达水面平均流速", "侧扫雷达水面平均流速（m/s）"],
@@ -30,10 +32,107 @@ ALIASES = {
 }
 
 
+# 按 x^10 ... x^0 由高到低输入。来源：用户提供的待复核关系式。
+DEFAULT_POLY_COEFFICIENTS = (
+    41.22, -152.3, 153.9, 61.88, -198.5, 100.6,
+    4.718, -12.84, 0.8066, 1.424, 0.03326,
+)
+
+
+def parse_coefficients(text):
+    """仅解析数字系数，按最高次幂到常数项排列，不执行表达式。"""
+    values = [v for v in re.split(r"[,，;；\s]+", text.strip()) if v]
+    try:
+        out = tuple(float(v) for v in values)
+    except ValueError as exc:
+        raise ValueError("多项式系数须为数字，使用英文/中文逗号或空格分隔") from exc
+    if not 2 <= len(out) <= 11 or not all(math.isfinite(v) for v in out):
+        raise ValueError("固定系数数量必须为2～11个，且全部为有限数值")
+    return out
+
+
+def polynomial_text(coefficients, variable="x"):
+    """公式显示，按实际存储的系数原精度输出。"""
+    degree = len(coefficients) - 1
+    terms = []
+    for i, value in enumerate(coefficients):
+        power = degree-i
+        if value == 0 and power != 0:
+            continue
+        magnitude = format(abs(float(value)), ".12g")
+        term = magnitude if power == 0 else magnitude + variable + (f"^{power}" if power != 1 else "")
+        if not terms:
+            terms.append(("-" if value < 0 else "") + term)
+        else:
+            terms.append((" - " if value < 0 else " + ") + term)
+    return "".join(terms)
+
+
+def fit_polynomial(x, y, degree):
+    """使用中心化/缩放多项式基底减少高阶病态，再转回标准幂系数。"""
+    if len(np.unique(x)) < degree + 1:
+        raise ValueError(f"{degree}次拟合至少需要{degree+1}个不同的雷达流速值")
+    if len(x) <= degree + 1:
+        raise ValueError(f"{degree}次拟合需要至少{degree+2}组有效样本，才能保留残差自由度")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = np.polynomial.Polynomial.fit(x, y, deg=degree).convert()
+    if any("poorly conditioned" in str(w.message).lower() for w in caught):
+        raise ValueError("多项式拟合数值病态：请降低阶数或检查雷达流速分布")
+    coefs = tuple(float(v) for v in model.coef[::-1])
+    if not np.all(np.isfinite(coefs)):
+        raise ValueError("多项式拟合系数出现非有限值")
+    return coefs
+
+
+def model_diagnostics(coefficients, x):
+    """仅在实测 x 区间内检查局部下降、负值以及曲率变化。"""
+    xx = np.linspace(float(np.min(x)), float(np.max(x)), 501)
+    yy = np.polyval(coefficients, xx)
+    if not np.all(np.isfinite(yy)):
+        return ["在实测流速范围内出现非有限预测值，结果不可直接使用"]
+    problems = []
+    if (yy < -1e-10).any():
+        problems.append("实测范围内存在负的预测断面流速")
+    if np.any(np.diff(yy) < -1e-8):
+        problems.append("实测范围内存在预测流速随雷达流速增加反而下降的区段")
+    if len(coefficients) > 4:
+        problems.append("高次多项式可能过拟合；须结合独立验证样本和外推边界审查")
+    return problems
+
+
+def compare_models(x, y, max_degree=10):
+    """比较各阶的样本内 RMSE 与留一法 RMSE；后者只作参考。"""
+    rows = []
+    for degree in range(1, min(max_degree, len(x)-2, len(np.unique(x))-1)+1):
+        try:
+            coeff = fit_polynomial(x, y, degree)
+            residual = y - np.polyval(coeff, x)
+            train_rmse = float(np.sqrt(np.mean(residual**2)))
+            loo_predictions = []
+            valid = True
+            for i in range(len(x)):
+                keep = np.arange(len(x)) != i
+                try:
+                    c = fit_polynomial(x[keep], y[keep], degree)
+                    loo_predictions.append(float(np.polyval(c, x[i])))
+                except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                    valid = False
+                    break
+            loo_rmse = float(np.sqrt(np.mean((y - np.array(loo_predictions))**2))) if valid else None
+            rows.append({"阶数": degree, "参数个数": degree+1, "样本内RMSE": train_rmse,
+                         "留一法RMSE": loo_rmse, "诊断提示": "；".join(model_diagnostics(coeff, x))})
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            continue
+    return pd.DataFrame(rows, columns=["阶数", "参数个数", "样本内RMSE", "留一法RMSE", "诊断提示"])
+
+
 @dataclass
 class Settings:
     """阈值来自所附报告的计算口径，可按审核要求调整。"""
-    mode: str = "fit"
+    mode: str = "fit"  # fit, fixed, poly_fit, poly_fixed
+    degree: int = 2
+    coefficients: tuple[float, ...] = DEFAULT_POLY_COEFFICIENTS
     param_a: float = 0.9432
     param_b: float = 0.0442
     sign_alpha: float = 0.25
@@ -45,8 +144,13 @@ class Settings:
     station: str = "宿迁某站"
 
     def validate(self):
-        if self.mode not in ("fit", "fixed"):
-            raise ValueError("计算模式必须为fit或fixed")
+        if self.mode not in ("fit", "fixed", "poly_fit", "poly_fixed"):
+            raise ValueError("计算模式必须为fit、fixed、poly_fit或poly_fixed")
+        if not isinstance(self.degree, int) or not 1 <= self.degree <= 10:
+            raise ValueError("多项式拟合阶数必须为1～10")
+        if self.mode == "poly_fixed":
+            if not 2 <= len(self.coefficients) <= 11 or not all(math.isfinite(float(z)) for z in self.coefficients):
+                raise ValueError("多项式固定系数应为2～11个有限数字")
         for key in ("sign_alpha", "runs_alpha", "deviation_alpha"):
             if not 0 < getattr(self, key) < 1:
                 raise ValueError(f"{key}必须在0与1之间")
@@ -141,16 +245,29 @@ def analyze(data, settings: Settings):
     sx, sy, sx2, sxy = map(float, (x.sum(), y.sum(), np.dot(x, x), np.dot(x, y)))
     denominator = n * sx2 - sx * sx
     if settings.mode == "fit":
-        # 中心化计算避免大偏置数据的抵消误差。
+        # 与原V1.0一致的中心化直线拟合。
         xc, yc = x - x.mean(), y - y.mean()
         xx = float(np.dot(xc, xc))
         if xx <= np.finfo(float).eps * max(1.0, float(np.dot(x, x))):
             raise ValueError("雷达流速变化不足，无法唯一确定带截距直线")
         calc_a = float(np.dot(xc, yc) / xx)
         calc_b = float(y.mean() - calc_a * x.mean())
-    else:
+        coefficients = (calc_a, calc_b)
+    elif settings.mode == "fixed":
         calc_a, calc_b = settings.param_a, settings.param_b
-    fitted = calc_a * x + calc_b
+        coefficients = (calc_a, calc_b)
+    elif settings.mode == "poly_fit":
+        coefficients = fit_polynomial(x, y, settings.degree)
+        calc_a, calc_b = (coefficients[0], coefficients[1]) if len(coefficients) == 2 else (None, None)
+    else:
+        coefficients = tuple(float(v) for v in settings.coefficients)
+        calc_a, calc_b = (coefficients[0], coefficients[1]) if len(coefficients) == 2 else (None, None)
+    degree = len(coefficients) - 1
+    fitted = np.polyval(coefficients, x)
+    if not np.all(np.isfinite(fitted)):
+        raise ValueError("计算得到非有限拟合流速，请检查系数与输入区间")
+    model_issues = model_diagnostics(coefficients, x)
+    formula = polynomial_text(coefficients, "x")
     residual = y - fitted
     eps = settings.zero_tolerance
     signs = np.where(residual > eps, 1, np.where(residual < -eps, -1, 0))
@@ -174,6 +291,8 @@ def analyze(data, settings: Settings):
     summary = {"软件名称": NAME, "版本": VERSION, "计算模式": settings.mode,
                "总样本数": len(raw), "有效参与数": n, "人工不参与数": int((~raw["参与率定"]).sum()),
                "数据无效数": int((~finite).sum()), "calc_a": calc_a, "calc_b": calc_b,
+               "多项式阶数": degree, "多项式系数(降幂)": list(coefficients),
+               "关系式": "V̄ = " + formula, "模型风险提示": "；".join(model_issues),
                "Σx": sx, "Σy": sy, "Σx²": sx2, "Σxy": sxy, "分母": denominator,
                "SSE": sse, "RMSE": math.sqrt(sse / n),
                "MAE": float(np.abs(residual).mean()), "r": r, "R²": r2,
@@ -219,12 +338,18 @@ def analyze(data, settings: Settings):
         se_mean = std_p / math.sqrt(n)
         statistic = abs(mean_p) / se_mean if se_mean > eps else (0.0 if abs(mean_p) <= eps else math.inf)
         critical_t = float(student_t.ppf(1 - settings.deviation_alpha / 2, n - 1))
-        uncertainty = 2 * math.sqrt(float(np.dot(relative, relative)) / (n - 2))
+        # 本程序将拟合模式的自由度按 n-(degree+1) 计算；固定公式沿用原程序 N-2 口径。
+        # 此为软件诊断计算，正式水文检验须按适用规范复核。
+        denominator_se = n - (degree + 1) if settings.mode in ("fit", "poly_fit") else n - 2
+        uncertainty = (2 * math.sqrt(float(np.dot(relative, relative)) / denominator_se)
+                       if denominator_se > 0 else None)
         tests += [test_item("偏离数值检验", statistic, critical_t, statistic <= critical_t, f"自由度{n-1}；P=(参比-拟合)/拟合"),
                   test_item("系统误差", mean_p, settings.system_limit, abs(mean_p) <= settings.system_limit, "计算值为小数比例，显示及表格以百分数表示"),
-                  test_item("随机不确定度", uncertainty, settings.uncertainty_limit, uncertainty <= settings.uncertainty_limit, "相对法2Se=2√[ΣP²/(N-2)]")]
+                  test_item("随机不确定度", uncertainty, settings.uncertainty_limit,
+                            None if uncertainty is None else uncertainty <= settings.uncertainty_limit,
+                            f"诊断性相对法2Se；分母自由度={denominator_se}；正式报告应依适用规范核定")]
         summary.update({"平均相对偏离": mean_p, "相对偏离标准差": std_p,
-                        "平均偏离标准差": se_mean, "相对法2Se": uncertainty})
+                        "平均偏离标准差": se_mean, "相对法2Se": uncertainty, "随机不确定度分母自由度": denominator_se})
     else:
         for title in ("偏离数值检验", "系统误差", "随机不确定度"):
             tests.append(test_item(title, note=f"{int((~valid_relative).sum())}组拟合值为零或近零；整体无法评价"))
@@ -238,11 +363,14 @@ def analyze(data, settings: Settings):
         "相对法有效数": int(valid_relative.sum())
     })
 
+    comparison = compare_models(x, y) if settings.mode in ("fit", "poly_fit") else pd.DataFrame()
     complete = all(item["结论"] in ("通过", "免检") for item in tests)
     summary["五项指标结论"] = "全部通过" if complete else "存在未通过或无法评价项目"
+    summary["审查提示"] = "本程序计算的检验结果仅供诊断，正式率定结论须按照适用水文规范审核。"
     summary["样本数提示"] = "达到报告采用的30组样本数量" if n >= 30 else "少于报告采用的30组样本数量"
     return {"raw": raw, "samples": samples, "runs": runs,
-            "summary": summary, "tests": tests, "settings": asdict(settings)}
+            "summary": summary, "tests": tests, "settings": asdict(settings),
+            "comparison": comparison}
 
 
 def make_figure(result):
@@ -257,8 +385,8 @@ def make_figure(result):
     x, y = df["雷达流速"], df["参比流速"]
     axes[0, 0].scatter(x, y, s=25, label=f"有效样本 N={len(df)}")
     xx = np.linspace(float(x.min()), float(x.max()), 100)
-    axes[0, 0].plot(xx, info["calc_a"] * xx + info["calc_b"], color="teal",
-                    label=f"V-={info['calc_a']:.6f}Vr+{info['calc_b']:.6f}")#V̄
+    axes[0, 0].plot(xx, np.polyval(info["多项式系数(降幂)"], xx), color="teal",
+                    label=f"{info['多项式阶数']}次关系线")
     axes[0, 0].set(xlabel="雷达流速 m/s", ylabel="参比流速 m/s", title="流速关系率定")
     axes[0, 0].legend(fontsize=8)
     axes[0, 1].scatter(x, df["残差"], s=25)
@@ -294,8 +422,15 @@ def export_result(result, directory: Path, source: Path | None = None):
         for key, title in (("raw", "原始数据与校验"), ("samples", "逐样本计算"), ("runs", "水位排序与符号变换")):
             result[key].to_excel(writer, sheet_name=title, index=False)
         pd.DataFrame(result["tests"]).to_excel(writer, sheet_name="五项指标", index=False)
-        pd.DataFrame(list(result["summary"].items()), columns=["项目", "数值"]).to_excel(writer, sheet_name="率定汇总", index=False)
-        pd.DataFrame(list(result["settings"].items()), columns=["参数", "值"]).to_excel(writer, sheet_name="参数配置", index=False)
+        pd.DataFrame([{"幂次": len(result["summary"]["多项式系数(降幂)"])-i-1, "系数": v}
+                      for i, v in enumerate(result["summary"]["多项式系数(降幂)"])]) \
+            .to_excel(writer, sheet_name="多项式系数", index=False)
+        if not result["comparison"].empty:
+            result["comparison"].to_excel(writer, sheet_name="阶数对比与留一验证", index=False)
+        pd.DataFrame([(k, json.dumps(v, ensure_ascii=False) if isinstance(v, list) else v)
+                      for k, v in result["summary"].items()], columns=["项目", "数值"]).to_excel(writer, sheet_name="率定汇总", index=False)
+        pd.DataFrame([(k, json.dumps(v, ensure_ascii=False) if isinstance(v, (tuple, list)) else v)
+                      for k, v in result["settings"].items()], columns=["参数", "值"]).to_excel(writer, sheet_name="参数配置", index=False)
         from openpyxl.styles import Font, PatternFill
         for ws in writer.book:
             ws.freeze_panes = "A2"
@@ -356,8 +491,19 @@ class Application:
             ttk.Button(bar, text=title, command=callback).pack(side="left", padx=4)
         config = ttk.LabelFrame(root, text="率定及精度配置", padding=8)
         config.pack(fill="x", padx=10)
-        self.mode = tk.StringVar(value="重新率定")
-        ttk.Combobox(config, textvariable=self.mode, values=["重新率定", "固定关系复核"], state="readonly", width=14).grid(row=0, column=0)
+        self.mode = tk.StringVar(value="重新率定（直线）")
+        ttk.Combobox(config, textvariable=self.mode,
+                     values=["重新率定（直线）", "固定直线复核", "多项式重新率定", "固定多项式复核"],
+                     state="readonly", width=20).grid(row=0, column=0)
+        ttk.Label(config, text="多项式阶数").grid(row=0, column=1)
+        self.degree = tk.StringVar(value="2")
+        ttk.Combobox(config, textvariable=self.degree, values=[str(i) for i in range(1, 11)],
+                     state="readonly", width=5).grid(row=0, column=2)
+        ttk.Label(config, text="固定多项式系数（从最高次到常数项，用逗号分隔）").grid(row=0, column=3, columnspan=3, sticky="e")
+        self.coefficients = tk.StringVar(value=", ".join(str(v) for v in DEFAULT_POLY_COEFFICIENTS))
+        ttk.Entry(config, textvariable=self.coefficients, width=54).grid(row=0, column=6, columnspan=2, sticky="ew")
+        self.degree.trace_add("write", self.invalidate)
+        self.coefficients.trace_add("write", self.invalidate)
         self.variables = {}
         fields = [("param_a", "斜率a", "0.9432"), ("param_b", "截距b", "0.0442"),
                   ("sign_alpha", "符号α", "0.25"), ("runs_alpha", "适线α", "0.05"),
@@ -455,13 +601,21 @@ class Application:
             values = {key: float(var.get()) for key, var in self.variables.items()}
             values["system_limit"] /= 100
             values["uncertainty_limit"] /= 100
-            settings = Settings(mode="fit" if self.mode.get() == "重新率定" else "fixed", **values)
+            mode_map = {"重新率定（直线）": "fit", "固定直线复核": "fixed",
+                        "多项式重新率定": "poly_fit", "固定多项式复核": "poly_fixed"}
+            mode = mode_map[self.mode.get()]
+            coefficients = parse_coefficients(self.coefficients.get()) if mode == "poly_fixed" else DEFAULT_POLY_COEFFICIENTS
+            settings = Settings(mode=mode, degree=int(self.degree.get()),
+                                coefficients=coefficients, **values)
             self.result = analyze(self.data, settings)
             summary = self.result["summary"]
             lines = [f"{NAME} V{VERSION}", f"有效参与样本 N={summary['有效参与数']}",
-                     f"V- = {summary['calc_a']:.6f} × Vr + {summary['calc_b']:.6f}",
+                     summary["关系式"],
                      f"RMSE={summary['RMSE']:.6f}；MAE={summary['MAE']:.6f}",
-                     f"r={summary['r']}；R²={summary['R²']}", ""]
+                     f"r={summary['r']}；R²={summary['R²']}",
+                     "适用输入范围（本次样本）：" +
+                     f"{summary['雷达流速最小值']:.5g}～{summary['雷达流速最大值']:.5g} m/s",
+                     "模型风险提示：" + (summary["模型风险提示"] or "未检出预设曲线风险"), ""]
             for item in self.result["tests"]:
                 value = item["计算值"]
                 display = str(value)
@@ -473,7 +627,13 @@ class Application:
             lines += [
                     summary["五项指标结论"],
                     summary["样本数提示"],
-                    "随机不确定度采用相对偏离法计算。"]
+                    "随机不确定度采用相对偏离法计算；正式报告须按适用标准复核。"]
+            if not self.result["comparison"].empty:
+                lines.extend(["", "各阶数比较（样本内RMSE / 留一法RMSE）："])
+                for _, row in self.result["comparison"].iterrows():
+                    loo = row["留一法RMSE"]
+                    lines.append(f"{int(row['阶数'])}次：{row['样本内RMSE']:.6f} / " +
+                                 (f"{loo:.6f}" if pd.notna(loo) else "不可计算"))
             self.text.delete("1.0", "end")
             self.text.insert("end", "\n".join(lines))
             from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
@@ -508,13 +668,26 @@ def main():
     parser.add_argument("--input", type=Path, help="已有同期配对样本文件")
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--fixed", nargs=2, type=float, metavar=("A", "B"), help="按固定a、b复核")
+    parser.add_argument("--degree", type=int, choices=range(1,11), help="重新率定的多项式阶数（1～10）")
+    parser.add_argument("--coefficients", type=str, help="固定多项式系数，按降幂用逗号分隔；可使用预置十次公式：preset")
     arguments = parser.parse_args()
     if arguments.input:
         try:
             settings = Settings()
+            if arguments.fixed and (arguments.degree or arguments.coefficients):
+                raise ValueError("--fixed不能与--degree或--coefficients同时使用")
+            if arguments.degree and arguments.coefficients:
+                raise ValueError("--degree与--coefficients不能同时使用")
             if arguments.fixed:
                 settings.mode = "fixed"
                 settings.param_a, settings.param_b = arguments.fixed
+            elif arguments.degree:
+                settings.mode = "poly_fit"
+                settings.degree = arguments.degree
+            elif arguments.coefficients:
+                settings.mode = "poly_fixed"
+                settings.coefficients = (DEFAULT_POLY_COEFFICIENTS if arguments.coefficients == "preset"
+                                         else parse_coefficients(arguments.coefficients))
             data = read_data(arguments.input)
             result = analyze(data, settings)
             print(export_result(result, arguments.output, arguments.input))
